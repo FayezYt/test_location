@@ -1,30 +1,58 @@
 const User = require('../models/User');
+const { errorCodes } = require('../utils/errorCodes');
 
 const authorizePermissions = (...requiredPermissions) => {
   return async (req, res, next) => {
     try {
-      const user = await User.findById(req.user.userId);
-      if (!user) {
-        return res.status(401).json({ message: 'Unauthorized - user not found' });
+      if (!req.user) {
+        return res.status(401).json({
+          success: false,
+          error: {
+            code: errorCodes.UNAUTHORIZED,
+            message: 'Authentication required'
+          }
+        });
       }
 
-      // 👑 If user is admin, skip permission check
+      const user = await User.findById(req.user.userId);
+      if (!user) {
+        return res.status(401).json({
+          success: false,
+          error: {
+            code: errorCodes.USER_NOT_FOUND,
+            message: 'User not found'
+          }
+        });
+      }
+
       if (req.user.role === 'admin') {
         return next();
       }
 
-      // 🔐 Check required permissions
-      const hasPermission = requiredPermissions.every((perm) => {
-        return user.permissions.includes(perm);
-      });
+      const hasPermission = requiredPermissions.every(perm => 
+        user.permissions.includes(perm)
+      );
 
       if (!hasPermission) {
-        return res.status(403).json({ message: 'Access Denied - insufficient permissions' });
+        return res.status(403).json({
+          success: false,
+          error: {
+            code: errorCodes.INSUFFICIENT_PERMISSIONS,
+            message: 'Insufficient permissions',
+            requiredPermissions
+          }
+        });
       }
 
       next();
     } catch (err) {
-      res.status(500).json({ message: 'Server error in permissions check', error: err.message });
+      res.status(500).json({
+        success: false,
+        error: {
+          code: errorCodes.SERVER_ERROR,
+          message: 'Permission check failed'
+        }
+      });
     }
   };
 };

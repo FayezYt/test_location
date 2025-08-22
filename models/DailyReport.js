@@ -7,21 +7,46 @@ const dailyReportSchema = new Schema({
     ref: 'Company',
     required: true
   },
-  repId: { type: Types.ObjectId,ref: 'User',required: true},
-  date: { // taken from the server and i have a dayjs.js in the utilts folder btw 
+  repId: { type: Types.ObjectId, ref: 'User', required: true },
+  date: { // taken from the server and i have a dayjs.js in the utils folder
     type: String,
     required: true
   },
   day: {
-        type: String,
-        enum: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'],
-        required: true
+    type: String,
+    enum: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'],
+    required: true
   },
-  notes: { // it will come from the USER
+
+  // الحالة العامة للتقرير
+  status: {
+    type: String,
+    enum: ['submitted', 'excused', 'absent'],
+    default: 'submitted'
+  },
+
+  // بيانات العذر في حال كان Excused
+  excuse: {
+    excuseType: {
+      type: String,
+      enum: ['medical', 'family', 'personal_off', 'other', 'transport', null],
+      default: null
+    },
+    reason: {
+      type: String,
+      default: ''
+    }
+  },
+
+  images: {
+    type: [String], // روابط الصور من Cloudinary
+    validate: [arrayLimit, '{PATH} exceeds the limit of 3']
+  },
+  notes: {
     type: String,
     default: ''
   },
-  visits: [ // FROM USER
+  visits: [
     {
       customerId: {
         type: Types.ObjectId,
@@ -35,14 +60,18 @@ const dailyReportSchema = new Schema({
         required: true
       },
       reason: {
-        type: String // optional، سبب عدم الزيارة لو status = not_visited
+        type: String
+      },
+      customerCode: {
+        type: String,
+        default: null
       },
       notes: {
         type: String,
         default: ''
       },
       duration: {
-        type: Number // بالدقائق، optional
+        type: Number
       },
       isExtra: {
         type: Boolean,
@@ -57,7 +86,11 @@ const dailyReportSchema = new Schema({
     totalExtra: { type: Number, default: 0 }
   }
 }, {
-  timestamps: true  // تضيف createdAt و updatedAt تلقائي
+  timestamps: true
 });
+
+function arrayLimit(val) {
+  return val.length <= 3;
+}
 
 module.exports = model('DailyReport', dailyReportSchema);

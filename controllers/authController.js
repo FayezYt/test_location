@@ -4,6 +4,7 @@ const { now, parseWithTZ } = require('../utils/dayjs');
 const LoginLog = require('../models/LoginLog');
 const getLocation = require('../utils/getLocation');
 const Notification = require('../models/Notification');
+const Subscription = require('../models/Subscription');
 
 require('dotenv').config();
 
@@ -36,23 +37,48 @@ const loginUser = async (req, res) => {
   const ipAddress = cleanIp(ipAddressRaw);
   const userAgent = req.headers['user-agent'];
   const timestamp = now().toDate();
-  const allUsers = await User.find({});
+  
   try {
+    // Find user by username
     const user = await User.findOne({ username });
     if (!user) {
-
       return res.status(401).json({ message: '❌ المستخدم غير موجود' });
     }
 
+    // Check if user is active
     if (user.isActive === false) {
-      return res.status(403).json({ message: '🚫 تم تعطيل حسابك مؤقتًا، تواصل مع المسئول' });
+      return res.status(403).json({ message: '🚫 تم تعطيل حسابك مؤقتًا، تواصل مع المسؤول' });
     }
 
+    // Check subscription status
+    const subscription = await Subscription.findOne({ companyId: user.companyId });
+    
+    if (!subscription) {
+      return res.status(403).json({ message: '🚫 لا يوجد اشتراك نشط لهذه الشركة' });
+    }
+    
+    // Check if subscription is expired (by status or date)
+    const currentDate = new Date();
+    if (subscription.status === 'expired' || currentDate > subscription.endDate) {
+      return res.status(403).json({ 
+        message: '🚫 انتهت صلاحية الاشتراك، يرجى تجديد الاشتراك' 
+      });
+    }
+    
+    // Check if subscription is suspended
+    if (subscription.status === 'suspended') {
+      return res.status(403).json({ 
+        message: '🚫 تم تعليق الاشتراك، يرجى التواصل مع ادارة البرنامج او فريق المبيعات' 
+      });
+    }
+
+    // Verify password
     const isMatch = await user.comparePassword(password);
     const loginStatus = isMatch ? 'success' : 'failed';
     const failureReason = isMatch ? undefined : 'Incorrect password';
     let token = null;
 
+    // Generate JWT token if password matches
     if (isMatch) {
       token = jwt.sign(
         { userId: user._id, company: user.companyId, role: user.role },
@@ -61,6 +87,7 @@ const loginUser = async (req, res) => {
       );
     }
 
+    // Get location data
     const locationObj = await getLocation(ipAddress);
     const locationString = JSON.stringify(locationObj);
 
@@ -80,6 +107,7 @@ const loginUser = async (req, res) => {
       location: locationString,
     });
 
+    // Return if password is incorrect
     if (loginStatus !== 'success') {
       return res.status(401).json({ message: '❌ كلمة السر غير صحيحة' });
     }
@@ -88,7 +116,7 @@ const loginUser = async (req, res) => {
     const userNotificationDelay = now().subtract(3, 'minute').toDate();
     const adminNotificationDelay = now().subtract(10, 'minute').toDate();
 
-    // User notification
+    // User notification for new login
     const recentUserNotification = await Notification.findOne({
       userId: user._id,
       actionType: 'login_success',
@@ -107,7 +135,7 @@ const loginUser = async (req, res) => {
       });
     }
 
-    // Admin notification
+    // Admin notification for representative login
     const adminIds = await getAdmins(user.companyId, user._id);
     if (adminIds.length > 0) {
       const recentAdminNotification = await Notification.findOne({
@@ -129,6 +157,7 @@ const loginUser = async (req, res) => {
       }
     }
 
+    // Successful login response
     return res.status(200).json({
       message: '✅ تم تسجيل الدخول بنجاح',
       token,
@@ -139,6 +168,11 @@ const loginUser = async (req, res) => {
         role: user.role,
         companyId: user.companyId,
       },
+      subscription: {
+        tier: subscription.tier,
+        status: subscription.status,
+        endDate: subscription.endDate
+      }
     });
 
   } catch (error) {
@@ -231,6 +265,21 @@ const logoutSpecificSession = async (req, res) => {
   }
 };
 
+const logoutUser = async (req, res) => {
+  try {
+    await LoginLog.findOneAndUpdate(
+      { token: req.token, tokenIsActive: true },
+      { tokenIsActive: false }
+    );
+
+    res.status(200).json({ 
+      message: `✅ تم تسجيل الخروج بنجاح ${req.user.fullName}` 
+    });
+  } catch (error) {
+    res.status(500).json({ message: '❌ خطأ أثناء تسجيل الخروج', error: error.message });
+  }
+};
+
 const verifyPassword = async (req, res) => {
   try {
     const { password } = req.body;
@@ -258,21 +307,6 @@ const verifyPassword = async (req, res) => {
 
   } catch (err) {
     return res.status(500).json({ message: 'Server error' });
-  }
-};
-
-const logoutUser = async (req, res) => {
-  try {
-    await LoginLog.findOneAndUpdate(
-      { token: req.token, tokenIsActive: true },
-      { tokenIsActive: false }
-    );
-
-    res.status(200).json({ 
-      message: `✅ تم تسجيل الخروج بنجاح ${req.user.fullName}` 
-    });
-  } catch (error) {
-    res.status(500).json({ message: '❌ خطأ أثناء تسجيل الخروج', error: error.message });
   }
 };
 

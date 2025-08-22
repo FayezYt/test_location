@@ -40,12 +40,20 @@ const userSchema = new mongoose.Schema({
     ref: 'Company',
     required: true
   },
-  role: {
-  type: String,
-  enum: ['owner', 'admin', 'preparer', 'sales'],
-  default: 'preparer',
-  required: true
-},
+    role: {
+    type: String,
+    enum: ['owner', 'admin', 'preparer', 'sales'],
+    default: 'preparer',
+    required: true
+  },
+  startShift: {
+    type: Number,
+    default: null // e.g., 480 for 08:00
+  },
+  endShift: {
+    type: Number,
+    default: null // e.g., 1200 for 20:00
+  },
   isActive: {
     type: Boolean,
     default: true

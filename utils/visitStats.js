@@ -1,22 +1,19 @@
 // utils/visitStats.js
-function calculateVisitStats(visits = []) {
-  let totalVisited = 0;
-  let totalNotVisited = 0;
-  let totalExtra = 0;
+const calculateVisitStats = (visits) => {
+  let stats = {
+    totalVisits: visits.length,
+    totalVisited: 0,
+    totalNotVisited: 0,
+    totalExtra: 0
+  };
 
-  // Single loop through visits for better performance
-  visits.forEach(v => {
-    if (v.status === 'visited') totalVisited++;
-    if (v.status === 'not_visited') totalNotVisited++;
-    if (v.isExtra) totalExtra++;
+  visits.forEach(visit => {
+    if (visit.status === 'visited') stats.totalVisited++;
+    if (visit.status === 'not_visited') stats.totalNotVisited++;
+    if (visit.isExtra) stats.totalExtra++;
   });
 
-  return {
-    totalVisits: visits.length,
-    totalVisited,
-    totalNotVisited,
-    totalExtra
-  };
-}
+  return stats;
+};
 
 module.exports = calculateVisitStats;

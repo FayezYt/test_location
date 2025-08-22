@@ -4,13 +4,18 @@ const DailyReport = require('../models/DailyReport');
 const Customer = require('../models/Customer');
 const VisitPlan = require('../models/VisitPlan');
 const Notification = require('../models/Notification');
+const RepProductStock = require('../models/RepProductStock');
+const RepStockHistory = require('../models/RepStockHistory');
+const Sample = require('../models/Sample');
+const Product = require('../models/Product');
 const calculateVisitStats = require('../utils/visitStats');
-const { now, parseWithTZ, dayjs } = require('../utils/dayjs');
-
+const { now, parseWithTZ } = require('../utils/dayjs');
+const { cloudinary, upload, deleteImage } = require('../config/cloudinary');
 const sendError = (res, status, message) => res.status(status).json({ success: false, message });
-const sendSuccess = (res, status, message, data = null) =>
+const sendSuccess = (res, status, message, data = null) => 
   res.status(status).json({ success: true, message, ...(data && { data }) });
 
+// Enhanced verifyCustomers function to include customer code
 const verifyCustomers = async (customerIds, companyId) => {
   try {
     // Validate all customer IDs
@@ -26,7 +31,7 @@ const verifyCustomers = async (customerIds, companyId) => {
     // Find customers and verify company match
     const customers = await Customer.find({
       _id: { $in: customerObjectIds }
-    }).select('_id companyId').lean();
+    }).select('_id companyId customer_code').lean();
 
     // Verify each customer
     const invalidCustomers = [];
@@ -90,13 +95,13 @@ const getSingleReport = async (req, res) => {
     const report = await DailyReport.findOne({ _id: id, companyId })
       .populate({
         path: 'repId',
-        match: { companyId }, // Ensure rep belongs to same company
+        match: { companyId },
         select: '_id fullName name email phone'
       })
       .populate({
         path: 'visits.customerId',
-        match: { companyId }, // Ensure customers belong to same company
-        select: '_id fullName phone isActive city address',
+        match: { companyId },
+        select: '_id fullName phone isActive city address customer_code',
         options: { lean: true }
       })
       .lean();
@@ -105,19 +110,28 @@ const getSingleReport = async (req, res) => {
       return sendError(res, 404, '❌ التقرير غير موجود أو لا ينتمي لشركتك');
     }
 
-    // Additional check if repId was filtered out by population
     if (!report.repId) {
       return sendError(res, 403, '🚫 لا يمكنك الوصول إلى هذا التقرير');
     }
 
+    // Get samples for this report
+    const samples = await Sample.find({ reportId: id })
+      .populate({
+        path: 'productId',
+        select: 'name weight weightUnit unitType'
+      })
+      .populate({
+        path: 'customerId',
+        select: 'fullName phone customer_code'
+      })
+      .lean();
+
     // Authorization check for sales reps
     if (role === 'sales') {
-      // Verify the report belongs to the requesting sales user
       if (report.repId._id.toString() !== userId) {
         return sendError(res, 403, '🚫 لا يمكنك الوصول إلى تقارير مندوبين آخرين');
       }
       
-      // Additional security: Verify the sales user is active and belongs to the company
       const userValid = await User.exists({
         _id: userId,
         companyId,
@@ -129,7 +143,6 @@ const getSingleReport = async (req, res) => {
         return sendError(res, 403, '🚫 حسابك غير مفعل أو لا ينتمي لهذه الشركة');
       }
     } else if (role === 'admin') {
-      // For admins, verify the report's rep belongs to their company
       const repValid = await User.exists({
         _id: report.repId._id,
         companyId,
@@ -144,25 +157,40 @@ const getSingleReport = async (req, res) => {
     // Filter out any visits where customer doesn't belong to company
     const validVisits = report.visits.filter(visit => visit.customerId !== null);
 
-    // Format the report
+    // Format the report with customer code
     const formattedReport = {
       ...report,
-      visits: validVisits,
-      repInfo: {
-        name: report.repId.fullName,
-        email: report.repId.email,
-        phone: report.repId.phone
-      },
       visits: validVisits.map(visit => ({
         ...visit,
+        customerCode: visit.customer_code || visit.customerId?.customer_code || null,
         customerInfo: {
           name: visit.customerId?.fullName || '[Deleted Customer]',
           phone: visit.customerId?.phone || 'N/A',
           city: visit.customerId?.city || 'N/A',
           address: visit.customerId?.isActive ? visit.customerId.address : 'N/A',
-          isActive: visit.customerId?.isActive ?? false
+          isActive: visit.customerId?.isActive ?? false,
+          customer_code: visit.customerId?.customer_code || null
         }
       })),
+      samples: samples.map(sample => ({
+        _id: sample._id,
+        type: sample.type,
+        productId: sample.productId?._id,
+        productName: sample.productId?.name,
+        quantity: sample.quantity,
+        weight: sample.productId?.weight,
+        weightUnit: sample.productId?.weightUnit,
+        unitType: sample.productId?.unitType,
+        customerId: sample.customerId?._id,
+        customerName: sample.customerId?.fullName,
+        customerCode: sample.customerId?.customer_code || null,
+        notes: sample.notes
+      })),
+      repInfo: {
+        name: report.repId.fullName,
+        email: report.repId.email,
+        phone: report.repId.phone
+      },
       stats: {
         ...report.stats,
         date: report.date,
@@ -190,121 +218,802 @@ const getSingleReport = async (req, res) => {
   }
 };
 
+// Helper functions
+const validateVisits = (visits) => {
+  if (!visits || !Array.isArray(visits)) {
+    return { isValid: false, error: '📛 يجب تقديم قائمة زيارات صالحة' };
+  }
+
+  const cleanedVisits = visits.map(v => {
+    const visit = {
+      customerId: v.customerId,
+      status: v.status,
+      reason: v.reason || '',
+      notes: v.notes || '',
+      isExtra: v.isExtra || false
+    };
+    if (v.status === 'visited' && v.duration !== null) {
+      visit.duration = v.duration;
+    }
+    return visit;
+  });
+
+  return { isValid: true, cleanedVisits };
+};
+
+// Enhanced validateCustomers to include customer code
+const validateCustomers = async (customerIds, companyId) => {
+  const customers = await Customer.find({ 
+    _id: { $in: customerIds },
+    companyId 
+  }).select('_id companyId customer_code').lean();
+
+  if (customers.length !== customerIds.length) {
+    const missingCustomers = customerIds.filter(id => 
+      !customers.some(c => c._id.toString() === id.toString())
+    );
+    return `❌ بعض العملاء غير موجودين أو لا ينتمون لشركتك: ${missingCustomers.join(', ')}`;
+  }
+  return null;
+};
+
+// Enhanced processVisitsForSalesRep to include customer code
+const processVisitsForSalesRep = async (visits, repId, companyId, day) => {
+  const visitPlan = await VisitPlan.findOne({ repId, companyId });
+  let plannedCustomerIds = [];
+  
+  if (visitPlan) {
+    const todayPlan = visitPlan.days.find(d => d.day === day);
+    if (todayPlan?.customers) {
+      plannedCustomerIds = todayPlan.customers.map(c => c.customerId.toString());
+    }
+  }
+
+  // Get customer info including codes
+  const customerIds = visits.map(v => v.customerId);
+  const customers = await Customer.find(
+    { _id: { $in: customerIds } },
+    { _id: 1, customer_code: 1 }
+  ).lean();
+
+  return visits.map(v => {
+    const customer = customers.find(c => c._id.equals(v.customerId));
+    
+    // Only mark as extra if:
+    // 1. The visit doesn't exist in the plan AND
+    // 2. The visit doesn't already have isExtra set to false
+    const shouldBeExtra = !plannedCustomerIds.includes(v.customerId.toString()) && 
+                         v.isExtra !== false;
+
+    return {
+      ...v,
+      customerCode: customer?.customer_code || null,
+      isExtra: shouldBeExtra
+    };
+  });
+};
+
+const validateSamples = async (samples, companyId, userId) => {
+  const validationResults = await Promise.all(samples.map(async (s, index) => {
+    const errors = [];
+    
+    // Basic validation
+    if (!s.productId || !mongoose.Types.ObjectId.isValid(s.productId)) {
+      errors.push('Invalid product ID');
+    }
+    if (!s.quantity || s.quantity <= 0) {
+      errors.push('Quantity must be greater than 0');
+    }
+    if (!['customer', 'personal'].includes(s.type)) {
+      errors.push('Invalid sample type');
+    }
+
+    // Validate product exists and belongs to company
+    if (s.productId && mongoose.Types.ObjectId.isValid(s.productId)) {
+      const product = await Product.findOne({
+        _id: s.productId,
+        companyId
+      });
+      if (!product) {
+        errors.push('Product not found or not in company');
+      }
+    }
+
+    // Additional validation for customer samples
+    if (s.type === 'customer') {
+      if (!s.customerId || !mongoose.Types.ObjectId.isValid(s.customerId)) {
+        errors.push('Invalid customer ID');
+      } else {
+        // Validate customer exists and belongs to company
+        const customer = await Customer.findOne({
+          _id: s.customerId,
+          companyId
+        });
+        if (!customer) {
+          errors.push('Customer not found or not in company');
+        }
+      }
+    }
+
+    return {
+      sample: s,
+      isValid: errors.length === 0,
+      errors: errors.length > 0 ? errors : undefined
+    };
+  }));
+
+  return {
+    validSamples: validationResults.filter(r => r.isValid).map(r => r.sample),
+    invalidSamples: validationResults.filter(r => !r.isValid)
+  };
+};
+
 const createOrUpdateReport = async (req, res) => {
   try {
     const { role, userId, companyId, username } = req.user;
-    const { notes, visits, reportId } = req.body;
 
-    if (!visits || !Array.isArray(visits)) {
-      return sendError(res, 400, '📛 يجب تقديم قائمة زيارات صالحة');
+    // Parse form data
+    const {
+      notes,
+      reportId,
+      isAdminUpdate = 'false',
+      existingImages,
+      status,
+      convertFromAbsent = 'false',
+      isExcusedAbsence = 'false', // New field for excused absence
+      excuseType, // New field for excuse type
+      excuseReason, // New field for excuse reason
+    } = req.body;
+
+    let visits = req.body.visits ? JSON.parse(req.body.visits) : [];
+    const samples = req.body.samples ? JSON.parse(req.body.samples) : [];
+    const deletedSamples = req.body.deletedSamples ? JSON.parse(req.body.deletedSamples) : [];
+    const keptImages = existingImages ? JSON.parse(existingImages) : [];
+    let newImages = req.files ? req.files.map(file => file.path) : [];
+
+    // Handle excused absence
+    const isExcused = isExcusedAbsence === 'true';
+    let proofUrl = '';
+    
+    if (isExcused) {
+      // Validate excuse data
+      if (!excuseType || !['medical', 'family', 'personal_off', 'other', 'transport'].includes(excuseType)) {
+        return sendError(res, 400, 'يجب تحديد نوع العذر (طبي/عائلي/شخصي/مواصلات/آخر)');
+      }
+      
+      if (excuseType === 'other' && !excuseReason) {
+        return sendError(res, 400, 'يجب تقديم سبب محدد عند اختيار "آخر"');
+      }
+
+      // For excused absence, empty the visits array
+      visits = [];
+      
+      // Handle proof image (only allow 1 image for proof)
+      if (newImages.length > 0) {
+        proofUrl = newImages[0];
+        newImages = []; // Clear other images
+      }
     }
 
-    const cleanedVisits = visits.map(v => {
-      const visit = {
-        customerId: v.customerId,
-        status: v.status,
-        reason: v.reason || '',
-        notes: v.notes || '',
-        isExtra: v.isExtra || false
-      };
-      if (v.status === 'visited' && v.duration !== null) {
-        visit.duration = v.duration;
+    // Validate visits (only if not excused absence)
+    let cleanedVisits = [];
+    if (!isExcused) {
+      const { isValid: visitsValid, cleanedVisits: validatedVisits, error: visitsError } = validateVisits(visits);
+      if (!visitsValid) {
+        return sendError(res, 400, visitsError);
       }
-      return visit;
-    });
+      cleanedVisits = validatedVisits;
 
-    const customerIds = cleanedVisits.map(v => v.customerId);
-    const customersError = await verifyCustomers(customerIds, companyId);
-    if (customersError) return sendError(res, 400, customersError);
+      // Validate customers
+      const customerIds = cleanedVisits.map(v => v.customerId);
+      const customersError = await validateCustomers(customerIds, companyId);
+      if (customersError) return sendError(res, 400, customersError);
+    }
 
-    const currentDate = now(); // Using your timezone-aware now() function
+    const currentDate = now();
     const dateStr = currentDate.format('YYYY-MM-DD');
     const day = currentDate.format('dddd');
 
+    // SALES REP LOGIC
     if (role === 'sales') {
-      let existingReport = await DailyReport.findOne({ repId: userId, companyId, date: dateStr });
+      let report = await DailyReport.findOne({
+        repId: userId,
+        companyId,
+        date: dateStr
+      });
 
-      if (reportId && (!existingReport || !existingReport._id.equals(reportId))) {
+      if (reportId && (!report || !report._id.equals(reportId))) {
         return sendError(res, 400, '📛 يمكنك فقط تعديل تقرير اليوم الخاص بك');
       }
 
-      const visitPlan = await VisitPlan.findOne({ repId: userId, companyId }).lean();
-      let plannedCustomerIds = [];
+      let processedVisits = [];
+      let stats = {
+        totalVisits: 0,
+        totalVisited: 0,
+        totalNotVisited: 0,
+        totalExtra: 0
+      };
 
-      if (visitPlan) {
-        const todayPlan = visitPlan.days.find(d => d.day === day);
-        if (todayPlan?.customers) {
-          plannedCustomerIds = todayPlan.customers.map(c => c.customerId.toString());
-        }
+      if (!isExcused) {
+        processedVisits = await processVisitsForSalesRep(cleanedVisits, userId, companyId, day);
+        stats = {
+          totalVisits: processedVisits.length,
+          totalVisited: processedVisits.filter(v => v.status === 'visited').length,
+          totalNotVisited: processedVisits.filter(v => v.status === 'not_visited').length,
+          totalExtra: processedVisits.filter(v => v.isExtra).length
+        };
       }
 
-      const processedVisits = cleanedVisits.map(v => ({
-        ...v,
-        isExtra: !plannedCustomerIds.includes(v.customerId.toString())
-      }));
+      if (report) {
+        // Handle image deletions for existing reports
+        const imagesToDelete = report.images.filter(img => !keptImages.includes(img));
+        
+        // Delete images from Cloudinary
+        await Promise.all(imagesToDelete.map(async (imageUrl) => {
+          try {
+            const parts = imageUrl.split('/');
+            const folder = parts[parts.length - 2];
+            const fileName = parts[parts.length - 1].split('.')[0];
+            const publicId = `${folder}/${fileName}`;
 
-      const stats = calculateVisitStats(processedVisits);
+            await deleteImage(publicId);
+          } catch (error) {
+            console.error('Error deleting image:', error);
+          }
+        }));
 
-      if (existingReport) {
-        existingReport.notes = notes || existingReport.notes;
-        existingReport.visits = processedVisits;
-        existingReport.stats = stats;
-        await existingReport.save();
+        // Combine kept images with new images (empty if excused)
+        const updatedImages = isExcused ? [] : [...keptImages, ...newImages];
 
-        return sendSuccess(res, 200, '✅ تم تحديث التقرير بنجاح', { report: existingReport });
+        // Update report
+        report.notes = notes || report.notes;
+        report.visits = processedVisits;
+        report.stats = stats;
+        report.images = updatedImages;
+        
+        // Handle excused status and data
+        if (isExcused) {
+          report.status = 'excused';
+          report.excuse = {
+            excuseType,
+            reason: excuseType === 'other' ? excuseReason : '',
+            proofUrl
+          };
+        } else if (report.status === 'excused') {
+          // If changing from excused to normal report
+          report.status = 'submitted';
+          report.excuse = {
+            excuseType: null,
+            reason: '',
+            proofUrl: ''
+          };
+        }
+        
+        await report.save();
       } else {
-        const newReport = new DailyReport({
+        // New report
+        report = new DailyReport({
           companyId,
           repId: userId,
           date: dateStr,
           day,
           notes: notes || '',
           visits: processedVisits,
-          stats
+          stats,
+          images: isExcused ? [] : newImages,
+          status: isExcused ? 'excused' : 'submitted',
+          excuse: isExcused ? {
+            excuseType,
+            reason: excuseType === 'other' ? excuseReason : '',
+            proofUrl
+          } : {
+            excuseType: null,
+            reason: '',
+            proofUrl: ''
+          }
         });
-        await newReport.save();
+        await report.save();
+      }
 
-        const recentNotification = await Notification.findOne({
-          actionType: 'send_daily_report',
-          'relatedEntity.entityType': 'DailyReport',
-          'relatedEntity.entityId': newReport._id,
-          createdAt: { $gte: now().subtract(60, 'minutes').toDate() }
-        });
-
-        if (!recentNotification) {
-          const adminIds = await getAdmins(companyId, userId);
-
-          await Notification.create({
-            userId,
-            targetUsers: adminIds,
-            actionType: 'send_daily_report',
-            type: 'info',
-            description: `📝 تم إرسال التقرير اليومي من المندوب ${username || 'غير معروف'}`,
-            relatedEntity: {
-              entityType: 'DailyReport',
-              entityId: newReport._id
-            }
+      // Handle samples only if not excused absence
+      if (!isExcused) {
+        // First handle deletions - return stock
+        if (deletedSamples && deletedSamples.length > 0) {
+          const deletedSamplesData = await Sample.find({
+            _id: { $in: deletedSamples },
+            reportId: report._id,
+            companyId
+          });
+          
+          await Promise.all(deletedSamplesData.map(async (sample) => {
+            await RepProductStock.findOneAndUpdate(
+              { companyId, repId: userId, productId: sample.productId },
+              { $inc: { quantity: sample.quantity } },
+              { upsert: true }
+            );
+            
+            await RepStockHistory.create({
+              companyId,
+              repId: userId,
+              productId: sample.productId,
+              quantityChange: sample.quantity,
+              reason: 'Sample deleted from report',
+              addedBy: userId,
+              includeInAnalysis: false
+            });
+          }));
+          
+          await Sample.deleteMany({
+            _id: { $in: deletedSamples },
+            reportId: report._id,
+            companyId
           });
         }
 
-        return sendSuccess(res, 201, '✅ تم إنشاء التقرير بنجاح', { report: newReport });
+        if (Array.isArray(samples) && samples.length > 0) {
+          // First validation layer - basic validation
+          const { validSamples, invalidSamples } = await validateSamples(samples, companyId, userId);
+          
+          if (invalidSamples && invalidSamples.length > 0) {
+            return sendError(res, 400, {
+              message: 'بعض العينات غير صالحة',
+              invalidSamples
+            });
+          }
+
+          // Get all existing samples for this report
+          const existingSamples = await Sample.find({
+            reportId: report._id,
+            companyId
+          });
+
+          // Separate samples into existing (being updated) and new (being added)
+          const updatedSamples = validSamples.filter(s => s._id);
+          const newSamples = validSamples.filter(s => !s._id);
+
+          // Check stock for NEW samples
+          const newSamplesStockCheck = await Promise.all(newSamples.map(async (sample) => {
+            const stock = await RepProductStock.findOne({
+              companyId,
+              repId: userId,
+              productId: sample.productId
+            });
+            
+            const availableQuantity = stock ? stock.quantity : 0;
+            return {
+              sample,
+              hasEnoughStock: availableQuantity >= sample.quantity,
+              availableQuantity,
+              requiredQuantity: sample.quantity,
+              productId: sample.productId
+            };
+          }));
+
+          // Check stock for UPDATED samples (only if quantity increased)
+          const updatedSamplesStockCheck = await Promise.all(updatedSamples.map(async (sample) => {
+            const stock = await RepProductStock.findOne({
+              companyId,
+              repId: userId,
+              productId: sample.productId
+            });
+            
+            const availableQuantity = stock ? stock.quantity : 0;
+            const existingSample = existingSamples.find(s => s._id.equals(sample._id));
+            const quantityDiff = sample.quantity - (existingSample?.quantity || 0);
+            
+            return {
+              sample,
+              hasEnoughStock: quantityDiff <= 0 || availableQuantity >= quantityDiff,
+              availableQuantity,
+              requiredQuantity: quantityDiff > 0 ? quantityDiff : 0,
+              productId: sample.productId,
+              existingQuantity: existingSample?.quantity || 0
+            };
+          }));
+
+          // Combine all stock check results
+          const allStockChecks = [...newSamplesStockCheck, ...updatedSamplesStockCheck];
+          
+          // Check for samples with insufficient stock
+          const insufficientStockSamples = allStockChecks.filter(result => 
+            result.requiredQuantity > 0 && !result.hasEnoughStock
+          );
+          
+          if (insufficientStockSamples.length > 0) {
+            // Get product details for better error messages
+            const productIds = insufficientStockSamples.map(s => s.productId);
+            const products = await Product.find({ _id: { $in: productIds } }).lean();
+            
+            const errorDetails = insufficientStockSamples.map(sample => {
+              const product = products.find(p => p._id.equals(sample.productId));
+              return {
+                productName: product ? product.name : 'منتج غير معروف',
+                available: sample.availableQuantity,
+                required: sample.requiredQuantity,
+                existing: sample.existingQuantity || 0
+              };
+            });
+            
+            const errorMessages = errorDetails.map(detail => 
+              `المنتج "${detail.productName}" - الكمية المتاحة: ${detail.available}، الكمية المطلوبة: ${detail.required}` +
+              (detail.existing ? ` (الكمية الحالية: ${detail.existing})` : '')
+            );
+            
+            return sendError(res, 400, {
+              message: '❌ لا يوجد مخزون كافي للعينات التالية:',
+              details: errorMessages,
+              insufficientStockSamples: errorDetails
+            });
+          }
+
+          // Process stock changes for NEW samples (full quantity)
+          await Promise.all(newSamplesStockCheck.map(async (result) => {
+            if (result.requiredQuantity > 0) {
+              await RepProductStock.findOneAndUpdate(
+                { companyId, repId: userId, productId: result.productId },
+                { $inc: { quantity: -result.requiredQuantity } },
+                { upsert: true }
+              );
+              
+              await RepStockHistory.create({
+                companyId,
+                repId: userId,
+                productId: result.productId,
+                quantityChange: -result.requiredQuantity,
+                reason: 'New sample added to report',
+                addedBy: userId,
+                includeInAnalysis: false
+              });
+            }
+          }));
+
+          // Process stock changes for UPDATED samples (only the difference)
+          await Promise.all(updatedSamplesStockCheck.map(async (result) => {
+            if (result.requiredQuantity > 0) {
+              await RepProductStock.findOneAndUpdate(
+                { companyId, repId: userId, productId: result.productId },
+                { $inc: { quantity: -result.requiredQuantity } },
+                { upsert: true }
+              );
+              
+              await RepStockHistory.create({
+                companyId,
+                repId: userId,
+                productId: result.productId,
+                quantityChange: -result.requiredQuantity,
+                reason: 'Sample quantity increased in report',
+                addedBy: userId,
+                includeInAnalysis: false
+              });
+            } else if (result.requiredQuantity < 0) {
+              const quantityToReturn = Math.abs(result.requiredQuantity);
+              await RepProductStock.findOneAndUpdate(
+                { companyId, repId: userId, productId: result.productId },
+                { $inc: { quantity: quantityToReturn } },
+                { upsert: true }
+              );
+              
+              await RepStockHistory.create({
+                companyId,
+                repId: userId,
+                productId: result.productId,
+                quantityChange: quantityToReturn,
+                reason: 'Sample quantity decreased in report',
+                addedBy: userId,
+                includeInAnalysis: false
+              });
+            }
+          }));
+
+          // Update or create samples
+          const bulkOps = validSamples.map(sample => ({
+            updateOne: {
+              filter: { _id: sample._id || new mongoose.Types.ObjectId() },
+              update: { 
+                $set: {
+                  companyId,
+                  takenBy: userId,
+                  productId: sample.productId,
+                  quantity: sample.quantity,
+                  type: sample.type,
+                  reportId: report._id,
+                  notes: sample.notes || '',
+                  ...(sample.type === 'customer' && { customerId: sample.customerId })
+                }
+              },
+              upsert: true
+            }
+          }));
+
+          await Sample.bulkWrite(bulkOps);
+        }
       }
+
+      const adminIds = await getAdmins(companyId, userId);
+      await Notification.create({
+        userId: userId,
+        targetUsers: adminIds,
+        actionType: isExcused ? 'excused_absence' : (reportId ? 'update_daily_report' : 'send_daily_report'),
+        description: isExcused 
+          ? `قام المستخدم ${username} بتقديم عذر لعدم الذهاب للعمل (${excuseType})`
+          : (reportId
+            ? `قام المستخدم ${username} بتحديث تقريره اليومي.`
+            : `قام المستخدم ${username} بإرسال تقريره اليومي بنجاح.`),
+        relatedEntity: {
+          entityType: 'DailyReport',
+          entityId: report._id
+        },
+        data: {
+          date: dateStr,
+          repName: username,
+          visitsCount: stats.totalVisits,
+          completedVisits: stats.totalVisited,
+          isExcused,
+          ...(isExcused && { excuseType, excuseReason: excuseType === 'other' ? excuseReason : '' })
+        }
+      });
+
+      return sendSuccess(
+        res,
+        reportId ? 200 : 201,
+        isExcused 
+          ? '✅ تم تقديم العذر بنجاح' 
+          : (reportId 
+            ? '✅ تم تحديث التقرير بنجاح' 
+            : '✅ تم إنشاء التقرير بنجاح'),
+        {
+          report: report.toObject()
+        }
+      );
     }
 
+    // ADMIN LOGIC
     if (role === 'admin') {
-      if (!reportId) return sendError(res, 400, '📛 يجب تقديم معرف التقرير للتحديث');
+      if (!reportId) {
+        return sendError(res, 400, '📛 يجب تقديم معرف التقرير للتحديث');
+      }
 
-      const existingReport = await DailyReport.findOne({ _id: reportId, companyId });
-      if (!existingReport) return sendError(res, 404, '❌ التقرير غير موجود أو لا ينتمي لشركتك');
+      const report = await DailyReport.findOne({ _id: reportId, companyId });
+      if (!report) {
+        return sendError(res, 404, '❌ التقرير غير موجود أو لا ينتمي لشركتك');
+      }
 
-      const stats = calculateVisitStats(cleanedVisits);
-      existingReport.notes = notes || existingReport.notes;
-      existingReport.visits = cleanedVisits;
-      existingReport.stats = stats;
+      // Automatically convert from excused/absent to submitted if report was excused/absent
+  if (convertFromAbsent === 'true' || report.status === 'absent' || report.status === 'excused') {
+    report.status = 'submitted'; // Change status automatically
+    report.excuse = {
+      excuseType: null,
+      reason: '',
+      proofUrl: ''
+    };
+    console.log(`Converted ${report.status} report ${reportId} to submitted status`);
+  } else if (status) {
+    // Allow admin to manually set status if needed
+    report.status = status;
+    
+    // If changing from excused to something else, clear excuse data
+    if (status !== 'excused') {
+      report.excuse = {
+        excuseType: null,
+        reason: '',
+        proofUrl: ''
+      };
+    }
+  }
 
-      await existingReport.save();
+      const repId = report.repId;
+      const processedVisits = await processVisitsForSalesRep(cleanedVisits, repId, companyId, day);
+      const stats = {
+        totalVisits: processedVisits.length,
+        totalVisited: processedVisits.filter(v => v.status === 'visited').length,
+        totalNotVisited: processedVisits.filter(v => v.status === 'not_visited').length,
+        totalExtra: processedVisits.filter(v => v.isExtra).length
+      };
+
+      // Handle image deletions for existing reports
+      const imagesToDelete = report.images.filter(img => !keptImages.includes(img));
+      
+      // Delete images from Cloudinary
+      await Promise.all(imagesToDelete.map(async (imageUrl) => {
+        try {
+          const parts = imageUrl.split('/');
+          const folder = parts[parts.length - 2];
+          const fileName = parts[parts.length - 1].split('.')[0];
+          const publicId = `${folder}/${fileName}`;
+
+          await deleteImage(publicId);
+        } catch (error) {
+          console.error('Error deleting image:', error);
+        }
+      }));
+
+      // Combine kept images with new images
+      const updatedImages = [...keptImages, ...newImages];
+
+      // Update report
+      report.notes = notes || report.notes;
+      report.visits = processedVisits;
+      report.stats = stats;
+      report.images = updatedImages;
+      await report.save();
+
+      // Handle deletions - return stock to original rep
+      if (deletedSamples && deletedSamples.length > 0) {
+        const deletedSamplesData = await Sample.find({
+          _id: { $in: deletedSamples },
+          reportId: report._id,
+          companyId
+        });
+        
+        await Promise.all(deletedSamplesData.map(async (sample) => {
+          await RepProductStock.findOneAndUpdate(
+            { companyId, repId: repId, productId: sample.productId },
+            { $inc: { quantity: sample.quantity } },
+            { upsert: true }
+          );
+          
+          await RepStockHistory.create({
+            companyId,
+            repId: repId,
+            productId: sample.productId,
+            quantityChange: sample.quantity,
+            reason: 'Admin deleted sample from report',
+            addedBy: userId,
+            includeInAnalysis: false
+          });
+        }));
+        
+        await Sample.deleteMany({
+          _id: { $in: deletedSamples },
+          reportId: report._id,
+          companyId
+        });
+      }
+
+      // Handle new/updated samples for admin
+      if (Array.isArray(samples) && samples.length > 0) {
+        // First validation layer - basic validation
+        const { validSamples, invalidSamples } = await validateSamples(samples, companyId, userId);
+        
+        if (invalidSamples && invalidSamples.length > 0) {
+          return sendError(res, 400, {
+            message: 'بعض العينات غير صالحة',
+            invalidSamples
+          });
+        }
+
+        // Get all existing samples for this report to compare quantities
+        const existingSamples = await Sample.find({
+          reportId: report._id,
+          companyId
+        });
+
+        // Second validation layer - check stock availability
+        const stockCheckResults = await Promise.all(validSamples.map(async (sample) => {
+          const stock = await RepProductStock.findOne({
+            companyId,
+            repId: userId,
+            productId: sample.productId
+          });
+          
+          const availableQuantity = stock ? stock.quantity : 0;
+          const existingSample = existingSamples.find(s => 
+            sample._id ? s._id.equals(sample._id) : s.productId.equals(sample.productId)
+          );
+          
+          // Calculate the net change in quantity
+          let netChange = 0;
+          let isNewSample = false;
+          
+          if (existingSample) {
+            netChange = sample.quantity - existingSample.quantity;
+          } else {
+            netChange = sample.quantity;
+            isNewSample = true;
+          }
+          
+          return {
+            sample,
+            hasEnoughStock: netChange <= 0 || availableQuantity >= netChange, // Only check if increasing quantity
+            availableQuantity,
+            requiredQuantity: netChange,
+            productId: sample.productId,
+            isNewSample,
+            existingQuantity: existingSample?.quantity || 0
+          };
+        }));
+
+        // Check for samples with insufficient stock
+        const insufficientStockSamples = stockCheckResults.filter(result => 
+          result.requiredQuantity > 0 && !result.hasEnoughStock
+        );
+        
+        if (insufficientStockSamples.length > 0) {
+          // Get product details for better error messages
+          const productIds = insufficientStockSamples.map(s => s.productId);
+          const products = await Product.find({ _id: { $in: productIds } }).lean();
+          
+          const errorDetails = insufficientStockSamples.map(sample => {
+            const product = products.find(p => p._id.equals(sample.productId));
+            return {
+              productName: product ? product.name : 'منتج غير معروف',
+              available: sample.availableQuantity,
+              required: sample.requiredQuantity,
+              existing: sample.existingQuantity
+            };
+          });
+          
+          const errorMessages = errorDetails.map(detail => 
+            `المنتج "${detail.productName}" - الكمية المتاحة: ${detail.available}، الكمية المطلوبة: ${detail.required} (الكمية الحالية: ${detail.existing})`
+          );
+          
+          return sendError(res, 400, {
+            message: '❌ لا يوجد مخزون كافي للعينات التالية:',
+            details: errorMessages,
+            insufficientStockSamples: errorDetails
+          });
+        }
+
+        // Process stock changes - we only need to process samples that are:
+        // 1. New samples (full quantity)
+        // 2. Existing samples with increased quantity (only the difference)
+        // 3. Existing samples with decreased quantity (only the difference)
+        await Promise.all(stockCheckResults.map(async (result) => {
+          const { sample, requiredQuantity, isNewSample } = result;
+          
+          if (requiredQuantity === 0) {
+            return; // No change in quantity, skip
+          }
+
+          const action = requiredQuantity > 0 ? 'deduct' : 'return';
+          const quantityChange = Math.abs(requiredQuantity);
+          
+          await RepProductStock.findOneAndUpdate(
+            { companyId, repId: userId, productId: sample.productId },
+            { $inc: { quantity: action === 'deduct' ? -quantityChange : quantityChange } },
+            { upsert: true }
+          );
+          
+          await RepStockHistory.create({
+            companyId,
+            repId: userId,
+            productId: sample.productId,
+            quantityChange: action === 'deduct' ? -quantityChange : quantityChange,
+            reason: isNewSample 
+              ? 'New sample added to report' 
+              : (action === 'deduct' 
+                ? 'Sample quantity increased in report' 
+                : 'Sample quantity decreased in report'),
+            addedBy: userId,
+            includeInAnalysis: false
+          });
+        }));
+
+        // Update or create samples
+        const bulkOps = validSamples.map(sample => ({
+          updateOne: {
+            filter: { _id: sample._id || new mongoose.Types.ObjectId() },
+            update: { 
+              $set: {
+                companyId,
+                takenBy: userId,
+                productId: sample.productId,
+                quantity: sample.quantity,
+                type: sample.type,
+                reportId: report._id,
+                notes: sample.notes || '',
+                ...(sample.type === 'customer' && { customerId: sample.customerId })
+              }
+            },
+            upsert: true
+          }
+        }));
+
+        await Sample.bulkWrite(bulkOps);
+      }
+
       return sendSuccess(res, 200, '✅ تم تحديث التقرير بنجاح بواسطة المدير', {
-        report: existingReport
+        report: report.toObject()
       });
     }
 
@@ -327,29 +1036,31 @@ const getReports = async (req, res) => {
       limit = 10,
       sortBy = 'date',
       sortOrder = 'desc',
-      customerName
+      customerName,
+      includeAbsent = false // New parameter to control absent reports inclusion
     } = req.query;
 
     // Base query - always filter by company
     const query = { companyId };
 
-    // Authorization logic
+    // If not explicitly requesting absent reports, exclude them by default
+    if (!includeAbsent) {
+      query.status = { $ne: 'absent' };
+    }
+
+    // Authorization logic (keep existing)
     if (role === 'sales') {
-      // Sales can only see their own reports
       query.repId = userId;
       
-      // If they try to specify a repId, return error
       if (repId && repId !== userId.toString()) {
         return sendError(res, 403, '🚫 لا يمكنك الوصول إلى تقارير مندوبين آخرين');
       }
     } else if (role === 'admin') {
-      // Admin can filter by repId but only within their company
       if (repId) {
         if (!mongoose.Types.ObjectId.isValid(repId)) {
           return sendError(res, 400, 'معرف المندوب غير صالح');
         }
         
-        // Verify the requested rep belongs to the same company
         const repExists = await User.exists({
           _id: repId,
           companyId,
@@ -364,7 +1075,9 @@ const getReports = async (req, res) => {
       }
     }
 
+    // Date filtering (keep existing)
     const today = now().format('YYYY-MM-DD');
+
     if (dateRange) {
       if (dateRange === 'today') {
         query.date = { $eq: today };
@@ -381,9 +1094,12 @@ const getReports = async (req, res) => {
       if (endDate) query.date.$lte = parseWithTZ(endDate).format('YYYY-MM-DD');
     }
 
+    // Sorting (modified to handle absent reports)
     let sort = {};
     if (sortBy === 'visits') {
       sort = null;
+    } else if (sortBy === 'status') {
+      sort.status = sortOrder === 'asc' ? 1 : -1;
     } else {
       sort[sortBy] = sortOrder === 'asc' ? 1 : -1;
     }
@@ -391,13 +1107,13 @@ const getReports = async (req, res) => {
     let reportsQuery = DailyReport.find(query)
       .populate({
         path: 'repId',
-        match: { companyId }, // Ensure populated rep belongs to same company
+        match: { companyId },
         select: '_id fullName name email'
       })
       .populate({
         path: 'visits.customerId',
-        match: { companyId }, // Ensure populated customers belong to same company
-        select: '_id fullName phone isActive'
+        match: { companyId },
+        select: '_id fullName phone isActive customer_code'
       })
       .lean();
 
@@ -405,22 +1121,28 @@ const getReports = async (req, res) => {
 
     const allReports = await reportsQuery;
 
+    // Custom sorting for visits count (modified to handle absent reports)
     let sortedReports = allReports;
     if (sortBy === 'visits') {
       sortedReports = allReports.sort((a, b) => {
-        const countA = (a.visits || []).filter(v => v.status === 'visited').length;
-        const countB = (b.visits || []).filter(v => v.status === 'visited').length;
+        // For absent reports, consider them as having 0 visits
+        const countA = a.status === 'absent' ? 0 : (a.visits || []).filter(v => v.status === 'visited').length;
+        const countB = b.status === 'absent' ? 0 : (b.visits || []).filter(v => v.status === 'visited').length;
         const diff = countA - countB;
         return sortOrder === 'asc' ? diff : -diff;
       });
     }
 
+    // Customer name filtering (keep existing)
     if (customerName) {
       const lowerName = customerName.toLowerCase();
-      sortedReports = sortedReports.filter(report =>
-        report.visits?.some(visit =>
+      sortedReports = sortedReports.filter(report => {
+        // Absent reports have no visits to filter by
+        if (report.status === 'absent') return false;
+        return report.visits?.some(visit =>
           visit.customerId?.fullName?.toLowerCase().includes(lowerName)
-      ));
+        );
+      });
     }
 
     const totalReports = sortedReports.length;
@@ -429,15 +1151,12 @@ const getReports = async (req, res) => {
     const skip = (currentPage - 1) * limit;
     const paginatedReports = sortedReports.slice(skip, skip + parseInt(limit));
 
-    const sentToday = await DailyReport.exists({
-      companyId,
-      repId: role === 'sales' ? userId : (repId ? repId : null),
-      date: today
-    });
-
+    // Format reports with additional absent report handling
     const formattedReports = paginatedReports.map(report => ({
       id: report._id,
       companyId: report.companyId,
+      status: report.status || 'submitted',
+      excuse: report.excuse || { excuseType: null, reason: '' }, 
       representative: report.repId ? {
         id: report.repId._id,
         name: report.repId.name,
@@ -447,13 +1166,19 @@ const getReports = async (req, res) => {
       repId: report.repId?._id || null,
       date: report.date,
       day: report.day,
-      notes: report.notes,
-      stats: report.stats,
-      visits: report.visits.map(visit => {
+      notes: report.notes || (report.status === 'absent' ? 'تقرير غياب تلقائي' : ''),
+      stats: report.status === 'absent' ? {
+        totalVisits: 0,
+        totalVisited: 0,
+        totalNotVisited: 0,
+        totalExtra: 0
+      } : report.stats,
+      visits: report.status === 'absent' ? [] : report.visits.map(visit => {
         const customer = visit.customerId;
         return {
           id: visit._id,
           customerId: customer?._id || null,
+          customerCode: visit.customer_code || customer?.customer_code || null,
           status: visit.status,
           reason: visit.reason,
           notes: visit.notes,
@@ -463,13 +1188,17 @@ const getReports = async (req, res) => {
             id: customer._id,
             name: customer.isActive ? customer.fullName : '[Deleted Customer]',
             phone: customer.isActive ? customer.phone : null,
-            isActive: customer.isActive
+            isActive: customer.isActive,
+            customer_code: customer.customer_code || null
           } : null
         };
       }),
       createdAt: report.createdAt,
-      updatedAt: report.updatedAt
+      updatedAt: report.updatedAt,
+      isAbsent: report.status === 'absent' // Additional flag for frontend
     }));
+
+    const sentToday = allReports.some(report => report.date === today);
 
     return res.status(200).json({
       success: true,
@@ -480,8 +1209,9 @@ const getReports = async (req, res) => {
         totalPages,
         hasNextPage: currentPage < totalPages,
         hasPrevPage: currentPage > 1,
-        sentToday: !!sentToday,
-        reports: formattedReports
+        sentToday: sentToday, // Now using the properly defined variable
+        reports: formattedReports,
+        includeAbsent: includeAbsent === 'true'
       }
     });
 
@@ -491,9 +1221,22 @@ const getReports = async (req, res) => {
   }
 };
 
+function getPublicIdFromUrl(url) {
+  // تفصل الرابط على '/' وتحصل على الجزء بعد 'upload' مباشرة
+  const parts = url.split('/');
+  // index اللي فيه كلمة 'upload'
+  const uploadIndex = parts.findIndex(part => part === 'upload');
+  // publicId هي كل الأجزاء بعد upload (مع استبعاد نسخة 'vXXXX')
+  const publicIdParts = parts.slice(uploadIndex + 2); // +1 للتجاوز 'upload' و +1 لتجاوز نسخة 'vXXXX'
+  // نضمهم مع بعض ونزيل الامتداد
+  const fullPublicId = publicIdParts.join('/');
+  // نحذف الامتداد
+  return fullPublicId.replace(/\.[^/.]+$/, '');
+}
+
 const deleteReportByAdmin = async (req, res) => {
   try {
-    const { role, companyId } = req.user;
+    const { role, companyId, userId, username } = req.user;
     const { id: reportId } = req.params;
 
     if (role !== 'admin') {
@@ -504,19 +1247,104 @@ const deleteReportByAdmin = async (req, res) => {
       return sendError(res, 400, '📛 معرف التقرير غير صالح');
     }
 
+    // 1. Find the report first to get images before deletion
+    const reportToDelete = await DailyReport.findOne({
+      _id: reportId,
+      companyId
+    }).populate('repId', 'fullName _id');
+
+    if (!reportToDelete) {
+      return sendError(res, 404, '❌ التقرير غير موجود أو لا ينتمي لشركتك');
+    }
+
+    // 2. Delete all images from Cloudinary first
+    if (reportToDelete.images && reportToDelete.images.length > 0) {
+      try {
+        await Promise.all(
+          reportToDelete.images.map(async (imageUrl) => {
+            const publicId = getPublicIdFromUrl(imageUrl);
+            await deleteImage(publicId);
+          })
+        );
+      } catch (error) {
+        console.error('Error deleting report images:', error);
+        // Continue with deletion even if image deletion fails
+      }
+    }
+
+    // 3. Now delete the report
     const deletedReport = await DailyReport.findOneAndDelete({
       _id: reportId,
       companyId
     });
 
-    if (!deletedReport) {
-      return sendError(res, 404, '❌ التقرير غير موجود أو لا ينتمي لشركتك');
+    // 4. Find all samples associated with this report
+    const samples = await Sample.find({
+      reportId: deletedReport._id,
+      companyId
+    });
+
+    // 5. Process each sample to return stock and create history
+    await Promise.all(samples.map(async (sample) => {
+      // Return the quantity to stock
+      await RepProductStock.findOneAndUpdate(
+        {
+          companyId,
+          repId: deletedReport.repId,
+          productId: sample.productId
+        },
+        { $inc: { quantity: sample.quantity } },
+        { upsert: true }
+      );
+
+      // Create history entry
+      await RepStockHistory.create({
+        companyId,
+        repId: deletedReport.repId,
+        productId: sample.productId,
+        quantityChange: sample.quantity,
+        reason: `تم حذف العينة بسبب حذف التقرير بالكامل بواسطة المسؤول ${username}`,
+        addedBy: userId,
+        includeInAnalysis: false
+      });
+    }));
+
+    // 6. Delete all samples associated with this report
+    await Sample.deleteMany({
+      reportId: deletedReport._id,
+      companyId
+    });
+
+    // 7. Send notification to the rep
+    if (deletedReport.repId) {
+      await Notification.create({
+        userId: userId,
+        targetUsers: [deletedReport.repId._id],
+        actionType: 'delete_report',
+        level: 'warning',
+        description: `تم حذف تقريرك المؤرخ بتاريخ ${deletedReport.date} بواسطة المسؤول ${username} (تم استرجاع ${samples.length} عينة)`,
+        relatedEntity: {
+          entityType: 'DailyReport',
+          entityId: reportId
+        },
+        data: {
+          date: deletedReport.date,
+          deletedBy: username,
+          deletedAt: new Date(),
+          samplesRestored: samples.length,
+          imagesDeleted: reportToDelete.images?.length || 0
+        }
+      }).catch(err => console.error('Notification error:', err));
     }
 
     return sendSuccess(res, 200, '✅ تم حذف التقرير بنجاح', {
       deletedReport: {
         id: deletedReport._id,
-        date: deletedReport.date
+        date: deletedReport.date,
+        repId: deletedReport.repId?._id,
+        repName: deletedReport.repId?.fullName,
+        samplesRestored: samples.length,
+        imagesDeleted: reportToDelete.images?.length || 0
       }
     });
 

@@ -22,29 +22,29 @@ const notificationSchema = new mongoose.Schema({
       'send_daily_report',
       'missed_daily_report',
       'reminder_to_send_report',
+      'update_daily_report',
+      'delete_report',
+      'reminder_to_send_report_admin',
+      'reminder_to_send_report_sales',
+      'daily_report_ready',
+      'excused_absence',
+      'update_location',
+      'remove_location'
     ],
     required: true
   },
   description: { type: String, required: true },
   relatedEntity: {
     entityType: { type: String },
-    entityId: { type: mongoose.Schema.Types.ObjectId }
+    entityId: { type: mongoose.Schema.Types.ObjectId },
+    date: { type: String } // YYYY-MM-DD format
   },
-  previousData: { type: mongoose.Schema.Types.Mixed },
-
-  // 🆕 الحقل الجديد
   changes: { type: mongoose.Schema.Types.Mixed, default: null },
-
   seen: { type: Boolean, default: false },
-  seenAt: {
-    type: Date,
-    default: null,
-  },
-
+  seenAt: { type: Date, default: null },
   sent: { type: Boolean, default: false },
   sentAt: { type: Date },
   sendError: { type: String },
-
   createdAt: { type: Date, default: Date.now }
 });
 

@@ -4,6 +4,12 @@ const LoginLog = require('../models/LoginLog.js');
 const { now } = require('../utils/dayjs');
 const mongoose = require('mongoose');
 const Notification = require('../models/Notification');
+const RepProductStock = require('../models/RepProductStock');
+const RepStockHistory = require('../models/RepStockHistory');
+const CustomerAssignment = require('../models/CustomerAssignment');
+const DailyReport = require('../models/DailyReport');
+const Sample = require('../models/Sample');
+const VisitPlan = require('../models/VisitPlan');
 const Subscription = require('../models/Subscription');
 const Update = require('../models/Update'); // تأكد إنه موجود بأعلى الملف
 const ALLOWED_ROLES = ['owner', 'admin', 'sales'];
@@ -157,7 +163,7 @@ const createUser = async (req, res) => {
       });
     }
 
-    // 4. Create user (without waiting for visit plan)
+    // 4. Create user first
     const newUser = new User({
       fullName,
       username,
@@ -167,20 +173,49 @@ const createUser = async (req, res) => {
       companyId,
       role,
       isActive,
-      permissions: permissions || [], // Add this line to include permissions
+      permissions: permissions || [],
       lastSeenUpdate: lastUpdate?.version || null
     });
 
     const savedUser = await newUser.save();
 
-    // 5. Handle visit plan in background (non-blocking)
+    // 5. Create visit plan if sales user
+    let visitPlan = null;
     if (savedUser.role === 'sales') {
-      createVisitPlanForSales(savedUser._id, companyId);
+      // Create empty visit plan with all 28 days (4 weeks)
+      const emptyDays = [];
+      const daysOfWeek = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+      
+      for (let week = 1; week <= 4; week++) {
+        daysOfWeek.forEach(day => {
+          emptyDays.push({
+            day,
+            weekNumber: week,
+            title: '',
+            customers: []
+          });
+        });
+      }
+
+      visitPlan = new VisitPlan({
+        repId: savedUser._id,
+        companyId,
+        days: emptyDays
+      });
+
+      try {
+        await visitPlan.save();
+      } catch (error) {
+        // If visit plan creation fails, attempt to delete the user to maintain consistency
+        await User.deleteOne({ _id: savedUser._id });
+        throw error;
+      }
     }
 
     res.status(201).json({
       message: '✅ تم إنشاء المستخدم بنجاح',
-      user: savedUser
+      user: savedUser,
+      visitPlan: visitPlan || undefined
     });
 
   } catch (error) {
@@ -209,27 +244,6 @@ const createUser = async (req, res) => {
     });
   }
 };
-
-// Move visit plan creation to separate function
-async function createVisitPlanForSales(userId, companyId) {
-  try {
-    const VisitPlan = require('../models/VisitPlan');
-    const existingPlan = await VisitPlan.findOne({ repId: userId, companyId });
-    
-    if (!existingPlan) {
-      await VisitPlan.create({
-        repId: userId,
-        companyId,
-        days: Array(7).fill().map((_, i) => ({
-          day: ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'][i],
-          customers: []
-        }))
-      });
-    }
-  } catch (err) {
-    console.error('Error creating visit plan:', err);
-  }
-}
 
 const getAllUsers = async (req, res) => {
   try {
@@ -417,17 +431,90 @@ const deleteUser = async (req, res) => {
       return res.status(400).json({ message: '❌ لا يمكنك حذف نفسك' });
     }
 
-    const deletedUser = await User.findOneAndDelete({ _id: userIdToDelete, companyId });
-    if (!deletedUser) {
+    // Verify the user exists and belongs to the company first
+    const userToDelete = await User.findOne({ _id: userIdToDelete, companyId });
+    if (!userToDelete) {
       return res.status(404).json({ message: '❌ المستخدم غير موجود أو ليس من نفس الشركة' });
     }
 
-    res.status(200).json({ message: '✅ تم حذف المستخدم بنجاح' });
-  } catch (error) {
-    if (process.env.NODE_ENV !== 'production') {
-      console.error(error);
+    // Perform deletions sequentially with error handling
+    try {
+      // 1. Delete all samples related to the user
+      await Sample.deleteMany({ 
+        companyId,
+        takenBy: userIdToDelete 
+      });
+
+      // 2. Delete all notifications where user is either the creator or target
+      await Notification.deleteMany({
+        $or: [
+          { userId: userIdToDelete },
+          { targetUsers: userIdToDelete }
+        ]
+      });
+
+      // 3. Delete visit plans
+      await VisitPlan.deleteMany({
+        companyId,
+        repId: userIdToDelete
+      });
+
+      // 4. Delete customer assignments
+      await CustomerAssignment.deleteMany({
+        repId: userIdToDelete
+      });
+
+      // 5. Delete rep stock and stock history
+      await RepProductStock.deleteMany({
+        companyId,
+        repId: userIdToDelete
+      });
+
+      await RepStockHistory.deleteMany({
+        companyId,
+        repId: userIdToDelete
+      });
+
+      // 6. Delete all reports related to the user
+      await DailyReport.deleteMany({
+        companyId,
+        repId: userIdToDelete
+      });
+
+      // Finally delete the user
+      await User.deleteOne({ _id: userIdToDelete, companyId });
+
+      res.status(200).json({ message: '✅ تم حذف المستخدم وكل بياناته المرتبطة بنجاح' });
+
+    } catch (error) {
+      // If any error occurs during deletion, try to recover by checking what was deleted
+      console.error('Error during deletion process:', error);
+      
+      // Check if user still exists (if deletion failed partway)
+      const userStillExists = await User.exists({ _id: userIdToDelete });
+      
+      if (userStillExists) {
+        // If user still exists, we can safely retry or inform admin
+        return res.status(500).json({ 
+          message: '❌ فشل حذف بعض البيانات المرتبطة، لم يتم حذف المستخدم',
+          error: error.message 
+        });
+      } else {
+        // If user was deleted but other operations failed, log for admin to clean up
+        console.error('User was deleted but some related data may remain:', userIdToDelete);
+        return res.status(500).json({ 
+          message: '❌ تم حذف المستخدم ولكن قد تبقى بعض البيانات المرتبطة',
+          error: error.message 
+        });
+      }
     }
-    res.status(500).json({ message: '❌ خطأ في حذف المستخدم', error: error.message });
+
+  } catch (error) {
+    console.error('Error deleting user:', error);
+    res.status(500).json({ 
+      message: '❌ خطأ في حذف المستخدم وبياناته المرتبطة', 
+      error: process.env.NODE_ENV !== 'production' ? error.message : undefined
+    });
   }
 };
 
